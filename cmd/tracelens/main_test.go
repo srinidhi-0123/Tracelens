@@ -5,10 +5,22 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
+	"tracelens/internal/circuitbreaker"
 	"tracelens/internal/metrics"
 	"tracelens/internal/ratelimiter"
 )
+
+func newDefaultBreaker(t *testing.T) *circuitbreaker.CircuitBreaker {
+	t.Helper()
+	cb, err := circuitbreaker.New(circuitbreaker.DefaultFailureThreshold, circuitbreaker.DefaultOpenTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cb
+}
 
 type spyResponseWriter struct {
 	header       http.Header
@@ -130,7 +142,7 @@ func TestProxyHandlerSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newProxyHandler(proxy, limiter, m)
+	handler := newProxyHandler(proxy, limiter, m, newDefaultBreaker(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/hello", nil)
 	req.RemoteAddr = "127.0.0.1:12345"
@@ -179,7 +191,7 @@ func TestProxyHandlerInvalidAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newProxyHandler(proxy, limiter, m)
+	handler := newProxyHandler(proxy, limiter, m, newDefaultBreaker(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/hello", nil)
 	req.RemoteAddr = "invalid-address-without-port"
@@ -226,7 +238,7 @@ func TestProxyHandlerRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newProxyHandler(proxy, limiter, m)
+	handler := newProxyHandler(proxy, limiter, m, newDefaultBreaker(t))
 
 	send := func() int {
 		t.Helper()
@@ -277,7 +289,7 @@ func TestProxyHandlerUpstreamFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newProxyHandler(proxy, limiter, m)
+	handler := newProxyHandler(proxy, limiter, m, newDefaultBreaker(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/hello", nil)
 	req.RemoteAddr = "10.0.0.1:4321"
@@ -318,7 +330,7 @@ func TestProxyHandlerTracksEndpointsSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newProxyHandler(proxy, limiter, m)
+	handler := newProxyHandler(proxy, limiter, m, newDefaultBreaker(t))
 
 	send := func(path string) int {
 		t.Helper()
@@ -356,5 +368,227 @@ func TestProxyHandlerTracksEndpointsSeparately(t *testing.T) {
 	snap := m.Snapshot()
 	if snap.TotalRequests != 3 || snap.StatusCounts[http.StatusOK] != 3 {
 		t.Fatalf("expected global total=3 and status 200=3, got %+v", snap)
+	}
+}
+
+func TestProxyHandlerClientErrorsDoNotTripCircuit(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	limiter := ratelimiter.NewLimiter(1, 0.0001)
+	m, err := metrics.NewMetrics(metricsWindowSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := circuitbreaker.New(2, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newProxyHandler(proxy, limiter, m, cb)
+
+	send := func(remoteAddr string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/hello", nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Trigger multiple 400s.
+	for i := 0; i < 3; i++ {
+		if code := send("bad-addr"); code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", code)
+		}
+	}
+
+	// Consume client A's single token, then trigger multiple 429s.
+	if code := send("10.0.0.1:1000"); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	for i := 0; i < 3; i++ {
+		if code := send("10.0.0.1:1000"); code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429, got %d", code)
+		}
+	}
+
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected circuit to stay CLOSED after client errors, got %s", cb.State())
+	}
+
+	// Another client must still be allowed through.
+	if code := send("10.0.0.2:1000"); code != http.StatusOK {
+		t.Fatalf("expected 200 for healthy client, got %d", code)
+	}
+}
+
+func TestProxyHandlerCircuitBreakerOpensAndRecovers(t *testing.T) {
+	var upstreamStatus atomic.Int32
+	upstreamStatus.Store(http.StatusInternalServerError)
+	var upstreamCalls atomic.Int32
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(int(upstreamStatus.Load()))
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	limiter := ratelimiter.NewLimiter(20, 1)
+	m, err := metrics.NewMetrics(metricsWindowSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := circuitbreaker.New(2, 20*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newProxyHandler(proxy, limiter, m, cb)
+
+	send := func() int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api", nil)
+		req.RemoteAddr = "10.0.0.9:9000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1 failure followed by an upstream 404 (healthy response) resets the counter.
+	if code := send(); code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", code)
+	}
+	upstreamStatus.Store(http.StatusNotFound)
+	if code := send(); code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", code)
+	}
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected CLOSED after upstream 404 reset, got %s", cb.State())
+	}
+
+	// 2 consecutive 500s now trip the circuit OPEN.
+	upstreamStatus.Store(http.StatusInternalServerError)
+	if code := send(); code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", code)
+	}
+	if code := send(); code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", code)
+	}
+	if cb.State() != circuitbreaker.StateOpen {
+		t.Fatalf("expected OPEN after 2 consecutive 500s, got %s", cb.State())
+	}
+
+	// While OPEN, request is rejected with 503 without calling upstream.
+	callsBeforeOpen := upstreamCalls.Load()
+	if code := send(); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while OPEN, got %d", code)
+	}
+	if upstreamCalls.Load() != callsBeforeOpen {
+		t.Fatalf("expected upstream not to be called while OPEN")
+	}
+
+	// Wait for recovery timeout, restore backend health, and send a probe.
+	time.Sleep(30 * time.Millisecond)
+	upstreamStatus.Store(http.StatusOK)
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected 200 on HALF-OPEN probe, got %d", code)
+	}
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected CLOSED after successful probe, got %s", cb.State())
+	}
+
+	// Subsequent requests continue to pass through.
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected 200 after recovery, got %d", code)
+	}
+
+	snap := m.Snapshot()
+	if snap.TotalRequests != 7 {
+		t.Fatalf("expected 7 total requests recorded, got %d", snap.TotalRequests)
+	}
+	if snap.StatusCounts[http.StatusServiceUnavailable] != 1 {
+		t.Fatalf("expected 503 count of 1, got %v", snap.StatusCounts)
+	}
+	if snap.StatusCounts[http.StatusNotFound] != 1 {
+		t.Fatalf("expected 404 count of 1, got %v", snap.StatusCounts)
+	}
+	if snap.StatusCounts[http.StatusInternalServerError] != 3 {
+		t.Fatalf("expected 500 count of 3, got %v", snap.StatusCounts)
+	}
+	if snap.StatusCounts[http.StatusOK] != 2 {
+		t.Fatalf("expected 200 count of 2, got %v", snap.StatusCounts)
+	}
+}
+
+func TestProxyHandlerPanicReleasesHalfOpenProbe(t *testing.T) {
+	shouldPanic := false
+	panickingProxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if shouldPanic {
+			panic("boom")
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	limiter := ratelimiter.NewLimiter(10, 1)
+	m, err := metrics.NewMetrics(metricsWindowSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := circuitbreaker.New(1, 20*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newProxyHandler(panickingProxy, limiter, m, cb)
+
+	// Trip the circuit OPEN with 1 failure.
+	req := httptest.NewRequest(http.MethodGet, "/boom", nil)
+	req.RemoteAddr = "10.0.0.7:1234"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if cb.State() != circuitbreaker.StateOpen {
+		t.Fatalf("expected OPEN, got %s", cb.State())
+	}
+
+	// Wait for HALF-OPEN and make the probe panic.
+	time.Sleep(30 * time.Millisecond)
+	shouldPanic = true
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from proxy")
+			}
+		}()
+		req2 := httptest.NewRequest(http.MethodGet, "/boom", nil)
+		req2.RemoteAddr = "10.0.0.7:1234"
+		handler.ServeHTTP(httptest.NewRecorder(), req2)
+	}()
+
+	// Probe slot must be released and breaker transitioned back to OPEN.
+	if cb.State() != circuitbreaker.StateOpen {
+		t.Fatalf("expected OPEN after panicked probe, got %s", cb.State())
+	}
+
+	// Wait for timeout again: a new probe must be allowed (not stuck forever).
+	time.Sleep(30 * time.Millisecond)
+	shouldPanic = false
+	req3 := httptest.NewRequest(http.MethodGet, "/boom", nil)
+	req3.RemoteAddr = "10.0.0.7:1234"
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusInternalServerError {
+		t.Fatalf("expected new probe to reach proxy and return 500, got %d", rec3.Code)
 	}
 }

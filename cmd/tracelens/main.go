@@ -8,6 +8,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"time"
+	"tracelens/internal/circuitbreaker"
 	"tracelens/internal/metrics"
 	"tracelens/internal/ratelimiter"
 )
@@ -53,7 +54,7 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
 }
 
-func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metrics.Metrics) http.Handler {
+func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metrics.Metrics, cb *circuitbreaker.CircuitBreaker) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		recorder := newStatusRecorder(w)
@@ -74,12 +75,35 @@ func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metric
 			return
 		}
 
+		// Check circuit breaker before calling the upstream proxy.
+		allowed, token := cb.Allow()
+		if !allowed {
+			http.Error(recorder, "Service temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+
+		// Always release the breaker outcome (including any HALF-OPEN probe
+		// slot) even if proxy.ServeHTTP panics.
+		recorded := false
+		defer func() {
+			if !recorded {
+				cb.RecordFailure(token)
+			}
+		}()
+
 		fmt.Println("Incoming request from:", clientIP)
 		fmt.Println("Incoming request headers:")
 		fmt.Println(r.Header)
 
 		// Forward allowed requests to backend
 		proxy.ServeHTTP(recorder, r)
+		recorded = true
+
+		if recorder.statusCode >= http.StatusInternalServerError {
+			cb.RecordFailure(token)
+		} else {
+			cb.RecordSuccess(token)
+		}
 	})
 }
 
@@ -103,7 +127,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	http.Handle("/", newProxyHandler(proxy, limiter, metricsEngine))
+	breaker, err := circuitbreaker.New(circuitbreaker.DefaultFailureThreshold, circuitbreaker.DefaultOpenTimeout)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	http.Handle("/", newProxyHandler(proxy, limiter, metricsEngine, breaker))
 	fmt.Println("TraceLens server starting on port 8080...")
 
 	err = http.ListenAndServe(":8080", nil)
