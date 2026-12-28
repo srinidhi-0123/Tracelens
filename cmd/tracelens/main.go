@@ -12,7 +12,10 @@ import (
 	"tracelens/internal/ratelimiter"
 )
 
-const metricsWindowSize = 1000
+const (
+	metricsWindowSize   = 1000
+	bottleneckThreshold = metrics.DefaultBottleneckThreshold
+)
 
 // statusRecorder wraps http.ResponseWriter to capture and forward only the
 // first HTTP status code written for a request.
@@ -55,7 +58,7 @@ func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metric
 		start := time.Now()
 		recorder := newStatusRecorder(w)
 		defer func() {
-			m.Record(recorder.statusCode, time.Since(start))
+			m.RecordEndpoint(r.URL.Path, recorder.statusCode, time.Since(start))
 		}()
 
 		// Extract client IP address

@@ -300,3 +300,61 @@ func TestProxyHandlerUpstreamFailure(t *testing.T) {
 		t.Fatalf("expected statusCounts map[502:1], got %v", snap.StatusCounts)
 	}
 }
+
+func TestProxyHandlerTracksEndpointsSeparately(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	limiter := ratelimiter.NewLimiter(5, 1)
+	m, err := metrics.NewMetrics(metricsWindowSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newProxyHandler(proxy, limiter, m)
+
+	send := func(path string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "10.0.0.5:8080"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := send("/hello"); code != http.StatusOK {
+		t.Fatalf("expected 200 for /hello, got %d", code)
+	}
+	if code := send("/hello"); code != http.StatusOK {
+		t.Fatalf("expected 200 for /hello, got %d", code)
+	}
+	if code := send("/items"); code != http.StatusOK {
+		t.Fatalf("expected 200 for /items, got %d", code)
+	}
+
+	statuses, err := m.DetectBottlenecks(bottleneckThreshold, metrics.DefaultMinBottleneckSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("expected 2 tracked endpoints, got %d (%+v)", len(statuses), statuses)
+	}
+	if statuses[0].Endpoint != "/hello" || statuses[0].TotalRequests != 2 || statuses[0].IsBottleneck {
+		t.Fatalf("unexpected /hello status: %+v", statuses[0])
+	}
+	if statuses[1].Endpoint != "/items" || statuses[1].TotalRequests != 1 || statuses[1].IsBottleneck {
+		t.Fatalf("unexpected /items status: %+v", statuses[1])
+	}
+
+	snap := m.Snapshot()
+	if snap.TotalRequests != 3 || snap.StatusCounts[http.StatusOK] != 3 {
+		t.Fatalf("expected global total=3 and status 200=3, got %+v", snap)
+	}
+}

@@ -12,11 +12,14 @@ import (
 // It is safe for concurrent use by multiple goroutines.
 type Metrics struct {
 	mu            sync.RWMutex
+	windowSize    int
+	maxEndpoints  int
 	totalRequests int64
 	statusCounts  map[int]int64
 	latencies     []time.Duration
 	nextIndex     int
 	count         int
+	endpoints     map[string]*Metrics
 }
 
 // Snapshot is an immutable, point-in-time view of the collected metrics.
@@ -37,6 +40,8 @@ func NewMetrics(windowSize int) (*Metrics, error) {
 	}
 
 	return &Metrics{
+		windowSize:   windowSize,
+		maxEndpoints: DefaultMaxEndpoints,
 		statusCounts: make(map[int]int64),
 		latencies:    make([]time.Duration, windowSize),
 	}, nil
