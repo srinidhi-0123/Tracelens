@@ -8,8 +8,77 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"time"
+	"tracelens/internal/metrics"
 	"tracelens/internal/ratelimiter"
 )
+
+const metricsWindowSize = 1000
+
+// statusRecorder wraps http.ResponseWriter to capture and forward only the
+// first HTTP status code written for a request.
+type statusRecorder struct {
+	http.ResponseWriter
+	statusCode  int
+	wroteHeader bool
+}
+
+func newStatusRecorder(w http.ResponseWriter) *statusRecorder {
+	return &statusRecorder{
+		ResponseWriter: w,
+		statusCode:     http.StatusOK,
+	}
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.statusCode = code
+	r.wroteHeader = true
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController access the underlying ResponseWriter.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metrics.Metrics) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		recorder := newStatusRecorder(w)
+		defer func() {
+			m.Record(recorder.statusCode, time.Since(start))
+		}()
+
+		// Extract client IP address
+		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			http.Error(recorder, "Invalid client address", http.StatusBadRequest)
+			return
+		}
+
+		// Check rate limit
+		if !limiter.Allow(clientIP) {
+			http.Error(recorder, "Rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+
+		fmt.Println("Incoming request from:", clientIP)
+		fmt.Println("Incoming request headers:")
+		fmt.Println(r.Header)
+
+		// Forward allowed requests to backend
+		proxy.ServeHTTP(recorder, r)
+	})
+}
 
 func main() {
 	backendURL, err := url.Parse("http://localhost:9000")
@@ -26,28 +95,12 @@ func main() {
 
 	limiter := ratelimiter.NewLimiter(5, 1)
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	metricsEngine, err := metrics.NewMetrics(metricsWindowSize)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-		// Extract client IP address
-		clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			http.Error(w, "Invalid client address", http.StatusBadRequest)
-			return
-		}
-
-		// Check rate limit
-		if !limiter.Allow(clientIP) {
-			http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-			return
-		}
-
-		fmt.Println("Incoming request from:", clientIP)
-		fmt.Println("Incoming request headers:")
-		fmt.Println(r.Header)
-
-		// Forward allowed requests to backend
-		proxy.ServeHTTP(w, r)
-	})
+	http.Handle("/", newProxyHandler(proxy, limiter, metricsEngine))
 	fmt.Println("TraceLens server starting on port 8080...")
 
 	err = http.ListenAndServe(":8080", nil)
