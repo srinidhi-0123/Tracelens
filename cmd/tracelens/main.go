@@ -107,6 +107,15 @@ func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metric
 	})
 }
 
+func newServerMux(proxy http.Handler, limiter *ratelimiter.Limiter, metricsEngine *metrics.Metrics, breaker *circuitbreaker.CircuitBreaker, dashboardDir string) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", newMetricsHandler(metricsEngine))
+	mux.Handle("/bottlenecks", newBottlenecksHandler(metricsEngine))
+	registerDashboardRoutes(mux, dashboardDir)
+	mux.Handle("/", newProxyHandler(proxy, limiter, metricsEngine, breaker))
+	return mux
+}
+
 func main() {
 	backendURL, err := url.Parse("http://localhost:9000")
 	if err != nil {
@@ -132,11 +141,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", newMetricsHandler(metricsEngine))
-	mux.Handle("/bottlenecks", newBottlenecksHandler(metricsEngine))
-	registerDashboardRoutes(mux, "dashboard")
-	mux.Handle("/", newProxyHandler(proxy, limiter, metricsEngine, breaker))
+	mux := newServerMux(proxy, limiter, metricsEngine, breaker, "dashboard")
 	fmt.Println("TraceLens server starting on port 8080...")
 
 	err = http.ListenAndServe(":8080", mux)
