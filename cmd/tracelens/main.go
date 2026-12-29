@@ -132,10 +132,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	http.Handle("/", newProxyHandler(proxy, limiter, metricsEngine, breaker))
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", newMetricsHandler(metricsEngine))
+	mux.Handle("/bottlenecks", newBottlenecksHandler(metricsEngine))
+	registerDashboardRoutes(mux, "dashboard")
+	mux.Handle("/", newProxyHandler(proxy, limiter, metricsEngine, breaker))
 	fmt.Println("TraceLens server starting on port 8080...")
 
-	err = http.ListenAndServe(":8080", nil)
+	err = http.ListenAndServe(":8080", mux)
 	if err != nil {
 		log.Fatal(err)
 	}

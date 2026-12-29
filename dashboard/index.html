@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TraceLens — HTTP Traffic Control Room</title>
+  <link rel="stylesheet" href="/dashboard/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- A. TOP SYSTEM HEADER -->
+    <header class="sys-header">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <rect x="1" y="1" width="18" height="18" stroke="currentColor" stroke-width="1.25"/>
+            <line x1="1" y1="10" x2="6" y2="10" stroke="currentColor" stroke-width="1.25"/>
+            <polyline points="6,10 8.5,5.5 11.5,14.5 14,10" stroke="#a3e635" stroke-width="1.5" fill="none"/>
+            <line x1="14" y1="10" x2="19" y2="10" stroke="currentColor" stroke-width="1.25"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="wordmark">TRACELENS</h1>
+          <p class="subtitle">REAL-TIME HTTP TRAFFIC INTELLIGENCE</p>
+        </div>
+      </div>
+
+      <div class="header-telemetry">
+        <div class="header-cell">
+          <span class="meta-label">LINK</span>
+          <span class="live-indicator" id="live-indicator">
+            <span class="signal-sq" id="signal-sq" aria-hidden="true"></span>
+            <span class="mono" id="live-label">CONNECTING</span>
+          </span>
+        </div>
+        <div class="header-cell">
+          <span class="meta-label">LAST UPDATED</span>
+          <span class="mono header-value" id="last-updated">—</span>
+        </div>
+        <div class="header-cell">
+          <span class="meta-label">SYSTEM STATUS</span>
+          <span class="status-tag status-waiting" id="system-status">WAITING</span>
+        </div>
+        <button type="button" class="refresh-btn" id="refresh-btn" title="Trigger immediate refresh">
+          SYNC
+        </button>
+      </div>
+    </header>
+
+    <!-- ERROR / DISCONNECTED BANNER -->
+    <div class="alert-banner" id="error-banner" role="alert" hidden>
+      <span class="alert-code">API UNAVAILABLE</span>
+      <span class="alert-message" id="error-message">Unable to reach TraceLens telemetry endpoints.</span>
+    </div>
+
+    <main class="dashboard-grid">
+      <!-- B. SYSTEM OVERVIEW -->
+      <section class="panel overview-panel" aria-labelledby="heading-overview">
+        <div class="panel-header">
+          <h2 id="heading-overview"><span class="section-idx">01</span> SYSTEM OVERVIEW</h2>
+          <span class="panel-meta mono" id="overview-meta">SOURCE: /metrics · /bottlenecks</span>
+        </div>
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <span class="kpi-label">TOTAL REQUESTS</span>
+            <span class="kpi-value mono" id="kpi-total-requests">—</span>
+            <span class="kpi-sub mono">all recorded</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-label">TRACKED ENDPOINTS</span>
+            <span class="kpi-value mono" id="kpi-tracked-endpoints">—</span>
+            <span class="kpi-sub mono">normalized paths</span>
+          </div>
+          <div class="kpi-cell" id="kpi-cell-bottlenecks">
+            <span class="kpi-label">BOTTLENECKS</span>
+            <span class="kpi-value mono" id="kpi-bottlenecks">—</span>
+            <span class="kpi-sub mono">flagged by backend</span>
+          </div>
+          <div class="kpi-cell" id="kpi-cell-5xx">
+            <span class="kpi-label">FAILED (5XX)</span>
+            <span class="kpi-value mono" id="kpi-failed-5xx">—</span>
+            <span class="kpi-sub mono">upstream / proxy</span>
+          </div>
+          <div class="kpi-cell" id="kpi-cell-429">
+            <span class="kpi-label">RATE LIMITED (429)</span>
+            <span class="kpi-value mono" id="kpi-rate-limited">—</span>
+            <span class="kpi-sub mono">from status_counts</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- C. LATENCY TELEMETRY + D. HTTP RESPONSE DISTRIBUTION -->
+      <div class="split-row">
+        <section class="panel" aria-labelledby="heading-latency">
+          <div class="panel-header">
+            <h2 id="heading-latency"><span class="section-idx">02</span> LATENCY TELEMETRY</h2>
+            <span class="panel-meta mono">UNIT: MS · ROLLING WINDOW</span>
+          </div>
+          <div class="latency-grid">
+            <div class="latency-cell">
+              <span class="latency-label">GLOBAL P50</span>
+              <div class="latency-reading">
+                <span class="latency-value mono" id="global-p50">—</span>
+                <span class="latency-unit mono">ms</span>
+              </div>
+              <span class="latency-desc">median response time</span>
+            </div>
+            <div class="latency-cell">
+              <span class="latency-label">GLOBAL P95</span>
+              <div class="latency-reading">
+                <span class="latency-value mono" id="global-p95">—</span>
+                <span class="latency-unit mono">ms</span>
+              </div>
+              <span class="latency-desc">95th percentile</span>
+            </div>
+            <div class="latency-cell">
+              <span class="latency-label">GLOBAL P99</span>
+              <div class="latency-reading">
+                <span class="latency-value mono" id="global-p99">—</span>
+                <span class="latency-unit mono">ms</span>
+              </div>
+              <span class="latency-desc">99th percentile</span>
+            </div>
+          </div>
+          <div class="panel-footnote">
+            <span class="mono" id="global-sample-count">SAMPLES: —</span>
+            <span class="footnote-note">Global percentiles reported directly from backend snapshot.</span>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="heading-responses">
+          <div class="panel-header">
+            <h2 id="heading-responses"><span class="section-idx">03</span> HTTP RESPONSE DISTRIBUTION</h2>
+            <span class="panel-meta mono" id="dist-total-label">TOTAL: —</span>
+          </div>
+
+          <div class="dist-body">
+            <div class="stacked-bar" id="status-bar" role="img" aria-label="HTTP status code distribution">
+              <div class="bar-empty mono" id="bar-empty">NO RESPONSE DATA</div>
+            </div>
+
+            <div class="dist-grid">
+              <div class="dist-row">
+                <span class="dist-key"><span class="swatch swatch-2xx"></span>2XX</span>
+                <span class="dist-count mono" id="count-2xx">—</span>
+                <span class="dist-pct mono" id="pct-2xx">—</span>
+              </div>
+              <div class="dist-row">
+                <span class="dist-key"><span class="swatch swatch-3xx"></span>3XX</span>
+                <span class="dist-count mono" id="count-3xx">—</span>
+                <span class="dist-pct mono" id="pct-3xx">—</span>
+              </div>
+              <div class="dist-row">
+                <span class="dist-key"><span class="swatch swatch-4xx"></span>4XX</span>
+                <span class="dist-count mono" id="count-4xx">—</span>
+                <span class="dist-pct mono" id="pct-4xx">—</span>
+              </div>
+              <div class="dist-row">
+                <span class="dist-key"><span class="swatch swatch-5xx"></span>5XX</span>
+                <span class="dist-count mono" id="count-5xx">—</span>
+                <span class="dist-pct mono" id="pct-5xx">—</span>
+              </div>
+            </div>
+
+            <div class="raw-codes" id="raw-codes">
+              <span class="meta-label">CODES</span>
+              <span class="mono raw-codes-list" id="raw-codes-list">—</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- E. ENDPOINT INTELLIGENCE -->
+      <section class="panel" aria-labelledby="heading-endpoints">
+        <div class="panel-header">
+          <h2 id="heading-endpoints"><span class="section-idx">04</span> ENDPOINT INTELLIGENCE</h2>
+          <span class="panel-meta mono" id="endpoint-summary">AWAITING DATA</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="endpoint-table">
+            <thead>
+              <tr>
+                <th scope="col" class="col-path">ENDPOINT</th>
+                <th scope="col" class="col-num">REQUESTS</th>
+                <th scope="col" class="col-num">SAMPLES</th>
+                <th scope="col" class="col-num">P50 (MS)</th>
+                <th scope="col" class="col-num">P95 (MS)</th>
+                <th scope="col" class="col-num">P99 (MS)</th>
+                <th scope="col" class="col-status">STATUS</th>
+              </tr>
+            </thead>
+            <tbody id="endpoint-tbody">
+              <tr>
+                <td colspan="7" class="table-state mono">Loading endpoint telemetry from GET /bottlenecks…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- F. SYSTEM ACTIVITY / TELEMETRY LINK -->
+      <section class="panel activity-panel" aria-labelledby="heading-activity">
+        <div class="panel-header">
+          <h2 id="heading-activity"><span class="section-idx">05</span> TELEMETRY LINK STATUS</h2>
+          <span class="panel-meta mono">GET /metrics · GET /bottlenecks</span>
+        </div>
+        <div class="activity-strip">
+          <div class="activity-item">
+            <span class="meta-label">API STATE</span>
+            <span class="mono activity-val" id="act-state">CONNECTING</span>
+          </div>
+          <div class="activity-item">
+            <span class="meta-label">LAST SUCCESSFUL REFRESH</span>
+            <span class="mono activity-val" id="act-last-success">—</span>
+          </div>
+          <div class="activity-item">
+            <span class="meta-label">POLL INTERVAL</span>
+            <span class="mono activity-val">2000 ms</span>
+          </div>
+          <div class="activity-item">
+            <span class="meta-label">FETCH RTT</span>
+            <span class="mono activity-val" id="act-rtt">—</span>
+          </div>
+          <div class="activity-item">
+            <span class="meta-label">CONSECUTIVE ERRORS</span>
+            <span class="mono activity-val" id="act-errors">0</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/dashboard/app.js"></script>
+</body>
+</html>
