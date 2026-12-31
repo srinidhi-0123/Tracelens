@@ -91,10 +91,6 @@ func newProxyHandler(proxy http.Handler, limiter *ratelimiter.Limiter, m *metric
 			}
 		}()
 
-		fmt.Println("Incoming request from:", clientIP)
-		fmt.Println("Incoming request headers:")
-		fmt.Println(r.Header)
-
 		// Forward allowed requests to backend
 		proxy.ServeHTTP(recorder, r)
 		recorded = true
